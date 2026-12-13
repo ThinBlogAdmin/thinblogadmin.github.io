@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { calculateStructure } from './physics.js';
-import { cableAxialRigidity, cableSelfWeight, checkStrength, MATERIALS } from './materials.js';
 import { flightObstacles, flightPoint, roofHeightAt, validateFlight } from './explore.js';
 import { createLandscape, disposeGroup } from './landscape.js';
 import './style.css';
@@ -18,8 +17,6 @@ const defaults = {
 };
 let settings = { ...defaults };
 let model;
-let simulation = null;
-let simulationWorker = null;
 let viewMode = 'orbit';
 let flight = null;
 let recording = null;
@@ -59,20 +56,7 @@ const groups = [
   { title: 'Cable system', subtitle: 'Connectivity & discretization', controls: [
     ['spacing', 'Hanger spacing', 50, 250, 10, 'm'],
     ['tension', 'Horizontal cable tension', 10000, 500000, 10000, 'kN'],
-    ['cableDiameter', 'Effective cable diameter', 10, 500, 10, 'mm'],
-    ['cableAxialRigidity', 'Cable axial rigidity EA', 100000, 50000000, 100000, 'kN'],
-    ['cableStrength', 'Cable tensile strength', 100, 5000, 10, 'MPa'],
-    ['cableLoad', 'Cable self-weight', 0, 5, 0.1, 'kN/m'],
     ['roofLoad', 'Roof load on plan area', 0, 0.5, 0.01, 'kPa']
-  ] },
-  { title: 'Simulation', subtitle: 'Fixed edge · vertical equilibrium', controls: [
-    ['membraneTension', 'Membrane tension', 100, 20000, 100, 'kN/m'],
-    ['hangerDiameter', 'Effective hanger diameter', 10, 500, 10, 'mm'],
-    ['hangerStrength', 'Hanger tensile strength', 100, 5000, 10, 'MPa'],
-    ['hangerStiffness', 'Hanger axial stiffness', 100, 10000, 100, 'kN/m'],
-    ['hangerPretension', 'Initial hanger force', 0, 1000, 10, 'kN'],
-    ['strengthFactor', 'Strength safety factor', 1, 5, 0.1, '×'],
-    ['exaggeration', 'Deformation display scale', 1, 50, 1, '×']
   ] }
 ];
 const format = (number, digits = 0) => new Intl.NumberFormat('en-US', { maximumFractionDigits: digits }).format(number);
@@ -81,47 +65,35 @@ const controlMarkup = (control) => {
   return `<label class="control"><span class="control-label"><span>${label}</span><output id="${key}-value"></output></span>
     <input type="range" id="${key}" min="${min}" max="${max}" step="${step}" value="${settings[key]}" data-unit="${unit}" aria-label="${label}"></label>`;
 };
-const materialMarkup = (key, label) => `<label class="select-label" for="${key}">${label}</label>
-  <select id="${key}"><option value="custom">Custom</option><option value="steel">Steel (illustrative)</option><option value="carbon">Carbon-fibre composite (illustrative)</option></select>
-  <p id="${key}-info" class="material-info"></p>`;
-
 document.querySelector('#app').innerHTML = `
   <aside class="sidebar">
     <div class="brand"><div class="brand-mark">C<span>.</span></div><div><strong>CANOPY</strong><small>STRUCTURE STUDY</small></div><span class="brand-tag">BETA</span></div>
     <div class="sidebar-intro"><span class="eyebrow"><span class="live-dot"></span> PARAMETRIC MODEL</span><h1>Shape the<br><em>extraordinary.</em></h1><p>Explore a cable-supported dome at monumental scale.</p></div>
     <div class="control-scroll">
       ${groups.map((group, i) => `<section class="control-section"><div class="section-title"><span class="section-number">0${i + 1}</span><div><h2>${group.title}</h2><p>${group.subtitle}</p></div></div>
-        ${group.title === 'Dome' ? `<label class="select-label" for="domeType">Surface model</label><select id="domeType"><option value="membrane">Tensioned membrane</option><option value="shell">Perfectly rigid dome</option></select>` : ''}
         ${group.title === 'Explore' ? `<label class="select-label" for="viewMode">View mode</label><select id="viewMode"><option value="orbit">Orbit overview</option><option value="firstperson">First person</option><option value="drone">Drone flight</option></select><div class="flight-actions"><button id="play-flight" disabled>▶ Play</button><button id="record-flight" disabled>● Record WebM</button><button id="stop-flight" disabled>■ Stop</button></div><p id="explore-status" class="explore-status" role="status">Choose a view to explore the dome.</p>` : ''}
-        ${group.title === 'Cable system' ? `<label class="select-label" for="connections">Pole connections</label><select id="connections"><option value="all">Every pair of poles</option><option value="neighbors">Adjacent poles only</option></select>${materialMarkup('cableMaterial', 'Main cable material')}` : ''}
-        ${group.title === 'Simulation' ? materialMarkup('hangerMaterial', 'Hanger material') : ''}
         ${group.controls.map(controlMarkup).join('')}</section>`).join('')}
-      <div class="model-note"><strong>PRELIMINARY MODEL</strong><p>Vertical equilibrium with fixed poles, anchors and dome edge. Strength limits are illustrative, not proof of safety or a structural design.</p></div>
+      <div class="model-note"><strong>ILLUSTRATIVE MODEL</strong><p>This is not a structural design or a safety assessment.</p></div>
     </div>
     <div class="sidebar-footer"><button id="reset" class="reset-button">↺ &nbsp; Reset model</button><span>UNITS SHOWN PER CONTROL</span></div>
   </aside>
   <main class="workspace">
     <div id="viewport" aria-label="Interactive 3D view of the dome structure"></div>
-    <header class="topbar"><div><span class="eyebrow">DESIGN EXPLORATION &nbsp; / &nbsp; 01</span><h2>Cable-supported dome</h2></div><div class="top-actions"><button id="simulate" class="simulate-button">▶ &nbsp; Run simulation</button><button id="save-settings" title="Save model settings">Save</button><button id="load-settings" title="Load model settings">Load</button><input id="settings-file" type="file" accept=".json,application/json" hidden><button id="capture" title="Save an image of the 3D view">↓ &nbsp; Export image</button></div></header>
+    <header class="topbar"><div><span class="eyebrow">DESIGN EXPLORATION &nbsp; / &nbsp; 01</span><h2>Cable-supported dome</h2></div><div class="top-actions"><button id="save-settings" title="Save model settings">Save</button><button id="load-settings" title="Load model settings">Load</button><input id="settings-file" type="file" accept=".json,application/json" hidden><button id="capture" title="Save an image of the 3D view">↓ &nbsp; Export image</button></div></header>
     <div class="view-label"><span>01</span><div><span id="view-title">ISOMETRIC VIEW</span><small id="view-caption">ORBIT TO EXPLORE</small></div></div>
-    <div class="view-key"><span><i class="key-pole"></i> POLES</span><span><i class="key-rope"></i> MAIN CABLES</span><span><i class="key-hanger"></i> HANGERS</span><span><i class="key-slack"></i> SLACK / INVALID</span></div>
+    <div class="view-key"><span><i class="key-pole"></i> POLES</span><span><i class="key-rope"></i> MAIN CABLES</span><span><i class="key-hanger"></i> HANGERS</span><span><i class="key-slack"></i> INVALID HANGERS</span></div>
     <div class="bottom-panel">
-      <div class="panel-heading"><div><span class="eyebrow">STRUCTURAL OVERVIEW</span><h3 id="results-title">Model preview</h3></div><div class="panel-actions"><span id="results-label" class="calc-label">PREVIEW · NOT SIMULATED</span><button id="toggle-results" aria-controls="result-metrics" aria-expanded="true">Hide results</button></div></div>
+      <div class="panel-heading"><div><span class="eyebrow">STRUCTURAL OVERVIEW</span><h3>Model preview</h3></div><div class="panel-actions"><button id="toggle-results" aria-controls="result-metrics" aria-expanded="true">Hide results</button></div></div>
       <div class="metrics" id="result-metrics">
         <div><span id="label-ropes">MAIN CABLES</span><strong id="metric-ropes">—</strong><small id="detail-ropes">pole-to-pole connections</small></div>
         <div><span id="label-hangers">HANGERS</span><strong id="metric-hangers">—</strong><small id="detail-hangers">sampled attachment points</small></div>
         <div><span id="label-sag">MAX. CABLE SAG</span><strong id="metric-sag">—</strong><small id="detail-sag">below support chord</small></div>
         <div><span id="label-tension">MAX. CABLE TENSION</span><strong id="metric-tension">—</strong><small id="detail-tension">approx. resultant</small></div>
       </div>
-      <div id="strength-checks" role="status" hidden></div>
       <div id="warnings" role="status"></div>
     </div>
     <div class="navigation-hint" id="navigation-hint"><span>↖</span> DRAG TO ORBIT <b>·</b> SCROLL TO ZOOM</div>
   </main>`;
-
-for (const key of ['domeType', 'connections', 'cableMaterial', 'hangerMaterial']) {
-  document.querySelector(`#${key}`).value = settings[key];
-}
 
 const viewport = document.querySelector('#viewport');
 const resultsPanel = document.querySelector('.bottom-panel');
@@ -234,7 +206,6 @@ function clearModel() {
 
 function drawModel(result) {
   clearModel();
-  const deformationScale = viewMode === 'orbit' ? settings.exaggeration : 1;
   const poleMaterial = new THREE.MeshStandardMaterial({ color: '#304942', metalness: 0.35, roughness: 0.55 });
   const poleGeometry = new THREE.CylinderGeometry(8, 13, settings.poleHeight, 10);
   for (const pole of result.poles) {
@@ -249,43 +220,25 @@ function drawModel(result) {
   poleGeometry.dispose();
   poleMaterial.dispose();
 
-  let roofGeometry;
+  const roofGeometry = new THREE.SphereGeometry(1, 96, 36, 0, Math.PI * 2, 0, Math.PI / 2);
   const roofLines = [];
-  if (simulation) {
-    roofGeometry = new THREE.BufferGeometry();
-    const displayedVertices = simulation.roofVertices.map((vertex, i) => [
-      vertex[0],
-      simulation.roofReference[i][1] + (vertex[1] - simulation.roofReference[i][1]) * deformationScale,
-      vertex[2]
-    ]);
-    roofGeometry.setAttribute('position', new THREE.Float32BufferAttribute(displayedVertices.flat(), 3));
-    roofGeometry.setIndex(simulation.roofTriangles.flat());
-    roofGeometry.computeVertexNormals();
-    for (const [a, b, c] of simulation.roofTriangles) {
-      roofLines.push(...displayedVertices[a], ...displayedVertices[b], ...displayedVertices[b], ...displayedVertices[c], ...displayedVertices[c], ...displayedVertices[a]);
-    }
-  } else {
-    roofGeometry = new THREE.SphereGeometry(1, 96, 36, 0, Math.PI * 2, 0, Math.PI / 2);
-  }
   const roof = new THREE.Mesh(roofGeometry, new THREE.MeshStandardMaterial({
-    color: settings.domeType === 'membrane' ? '#b5cfc4' : '#a9bdba',
-    roughness: settings.domeType === 'membrane' ? 0.8 : 0.42,
-    metalness: settings.domeType === 'membrane' ? 0 : 0.22,
+    color: '#b5cfc4', roughness: 0.8, metalness: 0,
     transparent: true, opacity: settings.roofOpacity / 100,
     side: THREE.DoubleSide, depthWrite: false
   }));
-  if (!simulation) roof.scale.set(settings.domeRadius, settings.domeHeight, settings.domeRadius);
+  roof.scale.set(settings.domeRadius, settings.domeHeight, settings.domeRadius);
   modelGroup.add(roof);
 
   const addSegment = (a, b) => roofLines.push(...a, ...b);
-  for (let ring = 1; !simulation && ring <= 8; ring++) {
+  for (let ring = 1; ring <= 8; ring++) {
     const phi = Math.PI / 2 * ring / 8;
     for (let i = 0; i < 96; i++) {
       const point = (angle) => [settings.domeRadius * Math.sin(phi) * Math.cos(angle), settings.domeHeight * Math.cos(phi) + 1, settings.domeRadius * Math.sin(phi) * Math.sin(angle)];
       addSegment(point(2 * Math.PI * i / 96), point(2 * Math.PI * (i + 1) / 96));
     }
   }
-  for (let spoke = 0; !simulation && spoke < 24; spoke++) {
+  for (let spoke = 0; spoke < 24; spoke++) {
     const angle = 2 * Math.PI * spoke / 24;
     for (let i = 0; i < 24; i++) {
       const point = (phi) => [settings.domeRadius * Math.sin(phi) * Math.cos(angle), settings.domeHeight * Math.cos(phi) + 1, settings.domeRadius * Math.sin(phi) * Math.sin(angle)];
@@ -299,18 +252,13 @@ function drawModel(result) {
   const cableVertices = [];
   const hangerVertices = [];
   const invalidVertices = [];
-  for (const [ropeIndex, rope] of result.ropes.entries()) {
-    for (const [spanIndex, span] of rope.spans.entries()) {
-      const simulatedSpan = simulation?.ropeResults[ropeIndex][spanIndex];
-      const heights = simulatedSpan ? simulatedSpan.heights.map((height, i) =>
-        span.unloaded[i] + (height - span.unloaded[i]) * deformationScale) : span.heights;
-      const hangers = simulatedSpan ? simulatedSpan.hangers.map((hanger) => ({
-        ...hanger, roof: hanger.referenceRoof + (hanger.roof - hanger.referenceRoof) * deformationScale
-      })) : span.hangers;
+  for (const rope of result.ropes) {
+    for (const span of rope.spans) {
+      const heights = span.heights;
       for (let i = 0; i < span.points.length - 1; i++) {
         cableVertices.push(span.points[i].x, heights[i], span.points[i].y, span.points[i + 1].x, heights[i + 1], span.points[i + 1].y);
       }
-      for (const hanger of hangers) {
+      for (const hanger of span.hangers) {
         const point = span.points[hanger.index];
         (hanger.valid ? hangerVertices : invalidVertices).push(point.x, heights[hanger.index], point.y, point.x, hanger.roof, point.y);
       }
@@ -327,35 +275,8 @@ function update() {
   }
   const warnings = document.querySelector('#warnings');
   try {
-    const presetCable = settings.cableMaterial !== 'custom';
-    const presetHanger = settings.hangerMaterial !== 'custom';
-    document.querySelector('#cableDiameter').disabled = !presetCable;
-    document.querySelector('#cableLoad').disabled = presetCable;
-    document.querySelector('#cableAxialRigidity').disabled = presetCable;
-    document.querySelector('#cableStrength').disabled = !presetCable;
-    document.querySelector('#hangerDiameter').disabled = !presetHanger;
-    document.querySelector('#hangerStiffness').disabled = presetHanger;
-    document.querySelector('#hangerStrength').disabled = !presetHanger;
-    if (presetCable) document.querySelector('#cableLoad-value').textContent = `${format(cableSelfWeight(settings), 3)} kN/m (derived)`;
-    if (presetCable) document.querySelector('#cableAxialRigidity-value').textContent = `${format(cableAxialRigidity(settings))} kN (derived)`;
-    if (presetHanger) document.querySelector('#hangerStiffness-value').textContent = 'Derived per hanger';
-    for (const [key, preset] of [['cableMaterial', presetCable], ['hangerMaterial', presetHanger]]) {
-      const property = MATERIALS[settings[key]];
-      document.querySelector(`#${key}-info`).textContent = preset
-        ? key === 'cableMaterial'
-          ? `${format(property.density)} kg/m³; ${property.modulusGPa} GPa. Effective solid area; strength is adjustable.`
-          : `${format(property.density)} kg/m³; ${property.modulusGPa} GPa. Effective solid area; weight included in simulation.`
-        : key === 'cableMaterial' ? 'Enter self-weight and axial rigidity below; strength is not checked.' : 'Use the constant stiffness below; weight and strength are not checked.';
-    }
     model = calculateStructure(settings);
     drawModel(model);
-    if (simulation) {
-      showSimulation();
-      return;
-    }
-    document.querySelector('#strength-checks').hidden = true;
-    document.querySelector('#results-title').textContent = 'Model preview';
-    document.querySelector('#results-label').textContent = 'PREVIEW · NOT SIMULATED';
     const labels = {
       ropes: ['MAIN CABLES', 'pole-to-pole connections'],
       hangers: ['HANGERS', 'sampled attachment points'],
@@ -376,58 +297,14 @@ function update() {
     if (model.roofCrossings) issues.push(`Cables intersect the fixed dome at ${format(model.roofCrossings)} sampled points.`);
     if (model.belowGround) issues.push(`Cables pass below ground at ${format(model.belowGround)} sampled points.`);
     warnings.className = issues.length ? 'warning warning-error' : 'warning';
-    warnings.textContent = issues.length ? `Preview only. ${issues.join(' ')}` : 'Preview only: run the simulation to calculate coupled roof and hanger forces.';
+    warnings.textContent = issues.length ? `Illustrative preview. ${issues.join(' ')}` : 'Illustrative preview; not a structural design.';
   } catch (error) {
     model = null;
     clearModel();
-    document.querySelector('#strength-checks').hidden = true;
     for (const id of ['ropes', 'hangers', 'sag', 'tension']) document.querySelector(`#metric-${id}`).textContent = '—';
     warnings.className = 'warning warning-error';
     warnings.textContent = error.message;
   }
-}
-
-function showSimulation() {
-  document.querySelector('#results-title').textContent = 'Static equilibrium';
-  document.querySelector('#results-label').textContent = 'CONVERGED · PRELIMINARY';
-  const metrics = {
-    ropes: ['ROOF DISPLACEMENT', `${format(simulation.maxRoofDisplacement, 2)} <small>m</small>`, 'maximum absolute vertical'],
-    hangers: ['PEAK HANGER FORCE', `${format(simulation.maxHangerForce)} <small>kN</small>`, 'tension-only springs'],
-    sag: ['SLACK HANGERS', format(simulation.slackHangers), `of ${format(simulation.hangerCount)} hangers`],
-    tension: ['MAX. CABLE TENSION', `${format(simulation.maxTension)} <small>kN</small>`, 'elastic cable elements']
-  };
-  for (const [key, [title, value, detail]] of Object.entries(metrics)) {
-    document.querySelector(`#label-${key}`).textContent = title;
-    document.querySelector(`#metric-${key}`).innerHTML = value;
-    document.querySelector(`#detail-${key}`).textContent = detail;
-  }
-  const issues = [];
-  if (!simulation.hangerCount) issues.push('No hanger attachments were found.');
-  if (simulation.intersections) issues.push(`Cable–roof intersections at ${format(simulation.intersections)} sampled points.`);
-  if (simulation.belowGround) issues.push(`Cable below ground at ${format(simulation.belowGround)} sampled points.`);
-  if (simulation.slackCableSegments) issues.push(`${format(simulation.slackCableSegments)} main cable segment(s) are slack.`);
-  if (simulation.roofBelowGround) issues.push(`Roof below ground at ${format(simulation.roofBelowGround)} mesh nodes; ground contact is not modeled.`);
-  if (simulation.maxRoofDisplacement > settings.domeHeight * 0.1) issues.push('Roof displacement exceeds 10% of the dome rise; the linear approximation may be unreliable.');
-  const checks = [
-    ['Main cable', settings.cableMaterial, simulation.maxTension, settings.cableDiameter, settings.cableStrength],
-    ['Hanger', settings.hangerMaterial, simulation.maxHangerForce, settings.hangerDiameter, settings.hangerStrength]
-  ];
-  let exceeded = false;
-  const checkLines = checks.map(([label, material, force, diameter, strength]) => {
-    if (material === 'custom') return `${label}: not checked (custom material).`;
-    if (label === 'Hanger' && !simulation.hangerCount) return 'Hanger: not checked (no hangers).';
-    const result = checkStrength(force, diameter, strength, settings.strengthFactor);
-    exceeded ||= result.exceeds;
-    return `${label}: ${result.exceeds ? 'EXCEEDS' : 'within'} assumed limit — ${format(result.stressMPa)} / ${format(result.allowableMPa)} MPa (${format(result.utilization * 100, 1)}%).`;
-  });
-  const strengthChecks = document.querySelector('#strength-checks');
-  strengthChecks.hidden = false;
-  strengthChecks.className = exceeded ? 'strength-checks strength-exceeded' : 'strength-checks';
-  strengthChecks.textContent = `${checkLines.join(' ')} Illustrative only; not a safety certification.`;
-  const warnings = document.querySelector('#warnings');
-  warnings.className = issues.length ? 'warning warning-error' : 'warning';
-  const scale = viewMode === 'orbit' ? settings.exaggeration : 1;
-  warnings.textContent = `${issues.join(' ')} Residual ${simulation.relativeResidual.toExponential(2)}; display deformation ${scale}×${scale > 1 ? ' (may create apparent clashes)' : ''}. Vertical-only approximation; not for design.`;
 }
 
 function exploreStatus(message, error = false) {
@@ -461,7 +338,7 @@ function setViewMode(next) {
     return;
   }
   if (next === 'firstperson') {
-    const height = roofHeightAt(settings, simulation, 0, 0);
+    const height = roofHeightAt(settings, null, 0, 0);
     if (height === null || height < 2.2) {
       document.querySelector('#viewMode').value = viewMode;
       exploreStatus('The dome is too low at the starting point for first-person view.', true);
@@ -550,7 +427,7 @@ function moveFirstPerson(delta) {
   const x = camera.position.x + (right * Math.cos(yaw) - forward * Math.sin(yaw)) * distance;
   const z = camera.position.z + (-forward * Math.cos(yaw) - right * Math.sin(yaw)) * distance;
   if (Math.hypot(x, z) > settings.domeRadius - 3) return;
-  const roof = roofHeightAt(settings, simulation, x, z);
+  const roof = roofHeightAt(settings, null, x, z);
   if (roof === null || roof < 2.2) return;
   if (model.poles.some((pole) => Math.hypot(x - pole.x, z - pole.y) < 14)) return;
   if (landscape.obstacles.some((object) => Math.hypot(x - object.x, z - object.z) < object.radius + 1)) return;
@@ -567,8 +444,8 @@ function startFlight(shouldRecord) {
     exploreStatus('A flight or recording is already in progress.', true);
     return;
   }
-  const obstacles = flightObstacles(settings, model, simulation, landscape.obstacles);
-  const problem = validateFlight(settings, simulation, obstacles);
+  const obstacles = flightObstacles(settings, model, null, landscape.obstacles);
+  const problem = validateFlight(settings, null, obstacles);
   if (problem) {
     exploreStatus(problem, true);
     return;
@@ -632,71 +509,12 @@ document.querySelector('#play-flight').addEventListener('click', () => startFlig
 document.querySelector('#record-flight').addEventListener('click', () => startFlight(true));
 document.querySelector('#stop-flight').addEventListener('click', () => cancelFlight('Flight stopped; incomplete recordings are discarded.'));
 
-function invalidateSimulation() {
-  cancelFlight('Flight cancelled because the model changed.');
-  simulation = null;
-  if (simulationWorker) {
-    simulationWorker.terminate();
-    simulationWorker = null;
-  }
-  document.querySelector('#simulate').disabled = false;
-  document.querySelector('#simulate').textContent = '▶  Run simulation';
-}
-
-document.querySelector('#simulate').addEventListener('click', () => {
-  if (!model) return;
-  invalidateSimulation();
-  const button = document.querySelector('#simulate');
-  button.disabled = true;
-  button.textContent = 'Calculating…';
-  document.querySelector('#results-label').textContent = 'SOLVING EQUILIBRIUM';
-  document.querySelector('#strength-checks').hidden = true;
-  document.querySelector('#warnings').className = 'warning';
-  document.querySelector('#warnings').textContent = 'Calculating static equilibrium; changing a model input cancels this run.';
-  try {
-    const worker = new Worker(new URL('./simulation-worker.js', import.meta.url), { type: 'module' });
-    simulationWorker = worker;
-    worker.onmessage = ({ data }) => {
-      if (worker !== simulationWorker) return;
-      worker.terminate();
-      simulationWorker = null;
-      button.disabled = false;
-      button.textContent = '▶  Run simulation';
-      if (data.error || !data.result.converged) {
-        update();
-        const warnings = document.querySelector('#warnings');
-        warnings.className = 'warning warning-error';
-        warnings.textContent = data.error ? `Simulation failed: ${data.error}` :
-          `Simulation did not converge: ${data.result.reason} Residual ${data.result.relativeResidual.toExponential(2)}.`;
-        return;
-      }
-      cancelFlight('Flight cancelled because the simulation result changed.');
-      simulation = data.result;
-      update();
-    };
-    worker.onerror = (event) => {
-      if (worker !== simulationWorker) return;
-      invalidateSimulation();
-      update();
-      const warnings = document.querySelector('#warnings');
-      warnings.className = 'warning warning-error';
-      warnings.textContent = `Simulation worker failed: ${event.message}`;
-    };
-    worker.postMessage({ ...settings });
-  } catch (error) {
-    invalidateSimulation();
-    document.querySelector('#results-label').textContent = 'PREVIEW · NOT SIMULATED';
-    document.querySelector('#warnings').className = 'warning warning-error';
-    document.querySelector('#warnings').textContent = `Could not start simulation: ${error.message}`;
-  }
-});
-
 for (const group of groups) for (const [key] of group.controls) {
   document.querySelector(`#${key}`).addEventListener('input', (event) => {
     settings[key] = Number(event.target.value);
-    const visualOnly = ['exaggeration', 'cableStrength', 'hangerStrength', 'strengthFactor', 'flightRadius',
-      'flightAltitude', 'flightDuration', 'moveSpeed', 'timeOfDay', 'roofOpacity', 'haze', 'interiorDensity', 'interiorLights'];
-    if (!visualOnly.includes(key)) invalidateSimulation();
+    const visualOnly = ['flightRadius', 'flightAltitude', 'flightDuration', 'moveSpeed', 'timeOfDay',
+      'roofOpacity', 'haze', 'interiorDensity', 'interiorLights'];
+    if (!visualOnly.includes(key)) cancelFlight('Flight cancelled because the model changed.');
     if (['flightRadius', 'flightAltitude', 'flightDuration', 'interiorDensity'].includes(key)) {
       cancelFlight('Flight cancelled because its path or landscape changed.');
     }
@@ -706,22 +524,10 @@ for (const group of groups) for (const [key] of group.controls) {
     if (viewMode === 'drone' && ['domeRadius', 'flightRadius', 'flightAltitude'].includes(key)) positionDrone(0);
   });
 }
-for (const key of ['domeType', 'connections', 'cableMaterial', 'hangerMaterial']) {
-  document.querySelector(`#${key}`).addEventListener('change', (event) => {
-    settings[key] = event.target.value;
-    if ((key === 'cableMaterial' || key === 'hangerMaterial') && settings[key] !== 'custom') {
-      const strengthKey = key === 'cableMaterial' ? 'cableStrength' : 'hangerStrength';
-      settings[strengthKey] = MATERIALS[settings[key]].strengthMPa;
-      document.querySelector(`#${strengthKey}`).value = settings[strengthKey];
-    }
-    invalidateSimulation();
-    update();
-  });
-}
 document.querySelector('#reset').addEventListener('click', () => {
-  invalidateSimulation();
+  cancelFlight('Flight cancelled because the model changed.');
   settings = { ...defaults };
-  for (const key of Object.keys(settings)) document.querySelector(`#${key}`).value = settings[key];
+  for (const group of groups) for (const [key] of group.controls) document.querySelector(`#${key}`).value = settings[key];
   rebuildLandscape();
   update();
   if (viewMode === 'drone') positionDrone(0);
@@ -750,25 +556,6 @@ settingsFile.addEventListener('change', async () => {
   try {
     const loaded = JSON.parse(await file.text());
     if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) throw new Error('Settings must be a JSON object.');
-    const newKeys = ['membraneTension', 'hangerStiffness', 'hangerPretension', 'exaggeration'];
-    const oldSimulation = newKeys.every((key) => !(key in loaded));
-    if (oldSimulation) for (const key of newKeys) loaded[key] = defaults[key];
-    const materialKeys = ['cableMaterial', 'hangerMaterial', 'cableDiameter', 'hangerDiameter'];
-    const oldMaterials = materialKeys.every((key) => !(key in loaded));
-    if (oldMaterials) {
-      loaded.cableMaterial = 'custom';
-      loaded.hangerMaterial = 'custom';
-      loaded.cableDiameter = defaults.cableDiameter;
-      loaded.hangerDiameter = defaults.hangerDiameter;
-    }
-    const elasticityKeys = ['cableAxialRigidity', 'cableStrength', 'hangerStrength', 'strengthFactor'];
-    const oldElasticity = elasticityKeys.every((key) => !(key in loaded));
-    if (oldElasticity) {
-      loaded.cableAxialRigidity = defaults.cableAxialRigidity;
-      loaded.cableStrength = MATERIALS[loaded.cableMaterial]?.strengthMPa ?? defaults.cableStrength;
-      loaded.hangerStrength = MATERIALS[loaded.hangerMaterial]?.strengthMPa ?? defaults.hangerStrength;
-      loaded.strengthFactor = defaults.strengthFactor;
-    }
     const visualKeys = ['flightRadius', 'flightAltitude', 'flightDuration', 'moveSpeed', 'timeOfDay',
       'roofOpacity', 'haze', 'interiorDensity', 'interiorLights'];
     const oldVisuals = visualKeys.every((key) => !(key in loaded));
@@ -780,18 +567,17 @@ settingsFile.addEventListener('change', async () => {
         throw new Error(`Invalid value for ${label}.`);
       }
     }
-    if (!['all', 'neighbors'].includes(loaded.connections) || !['membrane', 'shell'].includes(loaded.domeType) ||
-        !['custom', 'steel', 'carbon'].includes(loaded.cableMaterial) || !['custom', 'steel', 'carbon'].includes(loaded.hangerMaterial)) {
-      throw new Error('Invalid connection, surface or material type.');
+    cancelFlight('Flight cancelled because the model changed.');
+    settings = { ...defaults };
+    for (const group of groups) for (const [key] of group.controls) {
+      settings[key] = loaded[key];
+      document.querySelector(`#${key}`).value = settings[key];
     }
-    invalidateSimulation();
-    settings = Object.fromEntries(Object.keys(defaults).map((key) => [key, loaded[key]]));
-    for (const key of Object.keys(settings)) document.querySelector(`#${key}`).value = settings[key];
     rebuildLandscape();
     update();
     if (viewMode === 'drone') positionDrone(0);
     if (viewMode === 'firstperson') camera.position.set(0, 1.7, 0);
-    if (oldSimulation || oldMaterials || oldElasticity || oldVisuals) document.querySelector('#warnings').textContent = 'Legacy settings loaded; new controls use their default values. Run the simulation.';
+    document.querySelector('#warnings').textContent += ' Settings loaded; unavailable options use their fixed defaults.';
   } catch (error) {
     const warnings = document.querySelector('#warnings');
     warnings.className = 'warning warning-error';
